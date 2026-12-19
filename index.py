@@ -1,0 +1,68 @@
+"""Vercel entrypoint: Telegram webhook -> python-telegram-bot handlers."""
+import asyncio
+import hmac
+import logging
+
+from fastapi import FastAPI, Header, HTTPException, Request
+from telegram import Update
+from telegram.ext import ApplicationBuilder, TypeHandler
+
+from tgbot import admin
+from tgbot.autoreply import on_update
+from tgbot.config import Config
+from tgbot.db import Database
+
+cfg = Config.load()
+
+
+class RedactingFormatter(logging.Formatter):
+    def format(self, record):
+        return super().format(record).replace(cfg.bot_token, "***TOKEN***")
+
+
+logging.basicConfig(level=cfg.log_level)
+for h in logging.getLogger().handlers:
+    h.setFormatter(RedactingFormatter("%(levelname)s %(name)s: %(message)s"))
+for noisy in ("httpx", "httpcore"):
+    logging.getLogger(noisy).setLevel(logging.WARNING)  # their URLs contain the token
+
+log = logging.getLogger("bot")
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+_state: dict = {}
+_init_lock = asyncio.Lock()
+
+
+async def on_error(update, context):
+    log.error("Unhandled error: %s", context.error, exc_info=context.error)
+
+
+async def get_application():
+    async with _init_lock:
+        if "app" not in _state:
+            db = Database(cfg.database_url)
+            db.prune()
+            application = ApplicationBuilder().token(cfg.bot_token).updater(None).build()
+            application.bot_data["cfg"] = cfg
+            application.bot_data["db"] = db
+            admin.register(application, cfg.admin_user_id)
+            application.add_handler(TypeHandler(Update, on_update), group=1)
+            application.add_error_handler(on_error)
+            await application.initialize()
+            _state["app"] = application
+        return _state["app"]
+
+
+@app.get("/")
+async def health():
+    return {"ok": True, "service": "telegram-business-autoreply"}
+
+
+@app.post("/api/webhook")
+async def webhook(request: Request, x_telegram_bot_api_secret_token: str = Header(default="")):
+    if not hmac.compare_digest(x_telegram_bot_api_secret_token, cfg.webhook_secret):
+        raise HTTPException(status_code=403, detail="forbidden")
+    data = await request.json()
+    application = await get_application()
+    update = Update.de_json(data, application.bot)
+    await application.process_update(update)
+    return {"ok": True}
