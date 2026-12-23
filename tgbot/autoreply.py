@@ -104,7 +104,7 @@ async def _on_connection(update: Update, context):
         text = ("Connected, but the bot lacks the 'Reply to messages' permission. "
                 "Enable it in Settings > Telegram Business > Chatbots.")
     else:
-        text = "Business connection active. Use /status to check your settings."
+        text = "Business connection active. Open /start to see your panel."
     db.log("info", "connection", f["user_id"], f"enabled={f['is_enabled']} can_reply={f['can_reply']} authorized={authorized}")
     try:
         await context.bot.send_message(cfg.admin_user_id, text)
@@ -164,7 +164,7 @@ async def _on_message(update: Update, context):
         template_name = rule["template_name"]
     tpls = resolve_templates(db, template_name) or resolve_templates(db, db.get("active_template"))
     if not tpls:
-        db.log("error", "skipped", chat_id, "no active template; use /use <name>")
+        db.log("error", "skipped", chat_id, "no Text 1 set; open /start and set it")
         return
 
     allowed, prev_reply = db.reserve_reply(conn_id, chat_id, db.get_int("cooldown_seconds"))
@@ -174,10 +174,12 @@ async def _on_message(update: Update, context):
 
     # Serverless: work must finish before the HTTP response, so the delay is awaited inline (max 3 s).
     delay = max(0, min(3, db.get_int("reply_delay")))
-    await _deliver(context, conn_id, chat_id, tpls, prev_reply, delay)
+    who = sender.full_name + (f" @{sender.username}" if sender.username else "") + f" (id {sender.id})"
+    snippet = (msg.text or msg.caption or "[media]")[:200]
+    await _deliver(context, conn_id, chat_id, tpls, prev_reply, delay, who, snippet)
 
 
-async def _deliver(context, conn_id, chat_id, tpls, prev_reply, delay):
+async def _deliver(context, conn_id, chat_id, tpls, prev_reply, delay, who="", snippet=""):
     db: Database = context.bot_data["db"]
     if delay:
         await asyncio.sleep(delay)
@@ -194,7 +196,21 @@ async def _deliver(context, conn_id, chat_id, tpls, prev_reply, delay):
                         raise
                     await asyncio.sleep(min(float(e.retry_after), 30))
             db.log("info", "reply_sent", chat_id, f"template={tpl['name']} ({i + 1}/{len(tpls)})")
+        await _notify(context, who, snippet, len(tpls))
     except TelegramError as e:
         db.release_reply(conn_id, chat_id, prev_reply)  # let the next message try again
         db.log("error", "send_failed", chat_id, f"{type(e).__name__}: {e}")
         log.warning("Send failed for chat %s: %s", chat_id, e)
+
+
+async def _notify(context, who, snippet, count):
+    """Tell the owner a new customer wrote, so they can continue manually."""
+    db: Database = context.bot_data["db"]
+    if db.get("notify") == "0" or not who:
+        return
+    try:
+        await context.bot.send_message(
+            context.bot_data["cfg"].admin_user_id,
+            f"New chat: {who}\nThey wrote: {snippet}\nAuto-reply sent ({count} message(s)). Continue from your account.")
+    except TelegramError:
+        pass  # owner has not pressed /start in the bot chat yet

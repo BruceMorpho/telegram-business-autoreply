@@ -4,7 +4,7 @@ import hmac
 import logging
 
 from fastapi import FastAPI, Header, HTTPException, Request
-from telegram import Update
+from telegram import BotCommand, BotCommandScopeChat, Update
 from telegram.ext import ApplicationBuilder, TypeHandler
 
 from tgbot import admin
@@ -50,6 +50,28 @@ async def get_application():
             await application.initialize()
             _state["app"] = application
         return _state["app"]
+
+
+ALLOWED_UPDATES = ["message", "callback_query", "business_connection", "business_message",
+                   "edited_business_message", "deleted_business_messages"]
+
+
+@app.get("/api/setup")
+async def setup(request: Request, key: str = ""):
+    """Open once in a browser after deploying: registers the webhook with Telegram. Needs ?key=<WEBHOOK_SECRET>."""
+    if not hmac.compare_digest(key, cfg.webhook_secret):
+        raise HTTPException(status_code=403, detail="forbidden")
+    application = await get_application()
+    host = request.headers.get("x-forwarded-host") or request.url.hostname
+    url = f"https://{host}/api/webhook"
+    bot = application.bot
+    await bot.set_webhook(url=url, secret_token=cfg.webhook_secret, allowed_updates=ALLOWED_UPDATES)
+    await bot.set_my_commands([BotCommand("start", "Open the auto-reply panel")],
+                              scope=BotCommandScopeChat(cfg.admin_user_id))
+    info = await bot.get_webhook_info()
+    me = await bot.get_me()
+    return {"ok": True, "bot": f"@{me.username}", "webhook_url": info.url,
+            "pending_updates": info.pending_update_count, "last_error": info.last_error_message}
 
 
 @app.get("/")
