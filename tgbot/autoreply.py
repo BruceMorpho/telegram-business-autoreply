@@ -13,6 +13,8 @@ from .sender import send_template
 
 log = logging.getLogger(__name__)
 
+MAX_DELAY = 240  # seconds; Vercel functions may run up to 300 s
+
 
 def conn_fields(c) -> dict:
     """Read a BusinessConnection across Bot API versions (rights.can_reply vs legacy can_reply)."""
@@ -130,6 +132,9 @@ async def _on_message(update: Update, context):
         db.log("warn", "unauthorized_connection", chat_id, f"owner {conn['user_id']} is not the admin")
         return
 
+    if sender is not None and sender.id == conn["user_id"] and getattr(msg, "sender_business_bot", None) is None:
+        db.touch_owner(conn_id, chat_id)  # the owner replied manually; cancels a pending delayed auto-reply
+
     # ---- loop prevention: never answer the owner, bots, or messages sent via a business bot
     if sender is None or sender.is_bot or sender.id == conn["user_id"] \
             or getattr(msg, "sender_business_bot", None) is not None:
@@ -172,17 +177,21 @@ async def _on_message(update: Update, context):
         db.log("info", "skipped", chat_id, "cooldown active")
         return
 
-    # Serverless: work must finish before the HTTP response, so the delay is awaited inline (max 3 s).
-    delay = max(0, min(3, db.get_int("reply_delay")))
+    # Serverless: the delay is awaited inside this request (Vercel allows up to 300 s with Fluid compute).
+    delay = max(0, min(MAX_DELAY, db.get_int("reply_delay")))
+    started = int(time.time())
     who = sender.full_name + (f" @{sender.username}" if sender.username else "") + f" (id {sender.id})"
     snippet = (msg.text or msg.caption or "[media]")[:200]
-    await _deliver(context, conn_id, chat_id, tpls, prev_reply, delay, who, snippet)
+    await _deliver(context, conn_id, chat_id, tpls, prev_reply, delay, who, snippet, started)
 
 
-async def _deliver(context, conn_id, chat_id, tpls, prev_reply, delay, who="", snippet=""):
+async def _deliver(context, conn_id, chat_id, tpls, prev_reply, delay, who="", snippet="", started=0):
     db: Database = context.bot_data["db"]
     if delay:
         await asyncio.sleep(delay)
+        if db.owner_replied_since(conn_id, chat_id, started):
+            db.log("info", "skipped", chat_id, "you replied manually first; auto-reply cancelled")
+            return
     try:
         for i, tpl in enumerate(tpls):
             if i:

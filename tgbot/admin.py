@@ -2,6 +2,7 @@
 
 Two texts (msg1, msg2) are sent, in order, to a customer's FIRST message only.
 """
+import re
 import time
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -38,6 +39,28 @@ def _repeat_label(db) -> str:
     return f"{h:g}h quiet"
 
 
+MAX_DELAY = 240
+DELAY_PRESETS = [(0, "Instant"), (30, "30 sec"), (60, "1 min"), (120, "2 min"), (180, "3 min")]
+
+
+def _fmt_delay(s: int) -> str:
+    if s <= 0:
+        return "Instant"
+    if s < 60:
+        return f"{s} sec"
+    m, r = divmod(s, 60)
+    return f"{m} min" if r == 0 else f"{m} min {r} sec"
+
+
+def _parse_delay(text: str):
+    """'45', '45s', '2m', '1.5 min' -> seconds (0..MAX_DELAY) or None."""
+    m = re.match(r"^\s*(\d+(?:\.\d+)?)\s*(s|sec|secs|seconds?|m|min|mins|minutes?)?\s*$", text.lower())
+    if not m:
+        return None
+    secs = float(m.group(1)) * (60 if (m.group(2) or "s").startswith("m") else 1)
+    return int(round(secs)) if 0 <= secs <= MAX_DELAY else None
+
+
 def _kind(t) -> str:
     return "not set" if t is None else f"set ({t['media_type']})"
 
@@ -54,6 +77,7 @@ def _panel(db):
         f"Text 1: {_kind(t1)}",
         f"Text 2: {_kind(t2)}",
         f"Sent: {_repeat_label(db)}",
+        f"Delay before reply: {_fmt_delay(db.get_int('reply_delay'))}",
         f"Business connection: {'connected' if connected else 'NOT connected'}",
     ])
     kb = InlineKeyboardMarkup([
@@ -61,6 +85,7 @@ def _panel(db):
         [InlineKeyboardButton("👁 Preview", callback_data="pv"), InlineKeyboardButton("🗑 Remove Text 2", callback_data="d2")],
         [InlineKeyboardButton(f"🤖 Auto-reply: {'On' if on else 'Off'}", callback_data="ar"),
          InlineKeyboardButton(f"⏱ {_repeat_label(db)}", callback_data="rp")],
+        [InlineKeyboardButton(f"⏳ Delay: {_fmt_delay(db.get_int('reply_delay'))}", callback_data="dl")],
         [InlineKeyboardButton(f"🔔 Notify me: {'On' if notify else 'Off'}", callback_data="nt"),
          InlineKeyboardButton("📊 Status", callback_data="st")],
     ])
@@ -100,6 +125,16 @@ async def cancel(update: Update, context):
 async def on_content(update: Update, context):
     db = context.bot_data["db"]
     st = db.get_admin_state(update.effective_user.id)
+    if st and st["action"] == "delay":
+        secs = _parse_delay(update.message.text or "")
+        if secs is None:
+            await update.message.reply_text("Couldn't read that. Examples: 45s, 90, 2m, or 0 for instant. Max 4 min.")
+            return
+        db.set("reply_delay", secs)
+        db.clear_admin_state(update.effective_user.id)
+        text, kb = _panel(db)
+        await update.message.reply_text(text, reply_markup=kb)
+        return
     if not st or st["action"] != "capture":
         await update.message.reply_text("Open the panel with /start")
         return
@@ -133,6 +168,31 @@ async def on_cb(update: Update, context):
         await q.answer()
         await context.bot.send_message(chat_id, f"Send Text {n} now. Text with formatting, links, emojis, or a "
                                                 f"photo/video with caption all work. You can also forward a message. /cancel to stop.")
+        return
+    if data == "dl":
+        rows = [[InlineKeyboardButton(label, callback_data=f"dl:{secs}") for secs, label in DELAY_PRESETS[:3]],
+                [InlineKeyboardButton(label, callback_data=f"dl:{secs}") for secs, label in DELAY_PRESETS[3:]]
+                + [InlineKeyboardButton("✍️ Custom", callback_data="dl:c")]]
+        await q.answer()
+        await context.bot.send_message(chat_id, "How long should the bot wait before sending the auto-reply?\n"
+                                                "If you reply yourself during the wait, the auto-reply is cancelled.",
+                                       reply_markup=InlineKeyboardMarkup(rows))
+        return
+    if data.startswith("dl:"):
+        val = data[3:]
+        if val == "c":
+            db.set_admin_state(q.from_user.id, "delay", "")
+            await q.answer()
+            await context.bot.send_message(chat_id, "Type the delay: for example 45s, 90, 2m, or 0 for instant. Max 4 min. /cancel to stop.")
+            return
+        db.set("reply_delay", int(val))
+        await q.answer(f"Delay: {_fmt_delay(int(val))}")
+        try:
+            await q.message.delete()
+        except TelegramError:
+            pass
+        text, kb = _panel(db)
+        await context.bot.send_message(chat_id, text, reply_markup=kb)
         return
     if data == "pv":
         names = [n for n in ("msg1", "msg2") if db.get_template(n)]
