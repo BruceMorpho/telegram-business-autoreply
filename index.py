@@ -5,6 +5,7 @@ import logging
 
 from fastapi import FastAPI, Header, HTTPException, Request
 from telegram import BotCommand, BotCommandScopeChat, Update
+from telegram.error import TelegramError
 from telegram.ext import ApplicationBuilder, TypeHandler
 
 from tgbot import admin
@@ -66,8 +67,11 @@ async def setup(request: Request, key: str = ""):
     url = f"https://{host}/api/webhook"
     bot = application.bot
     await bot.set_webhook(url=url, secret_token=cfg.webhook_secret, allowed_updates=ALLOWED_UPDATES)
-    await bot.set_my_commands([BotCommand("start", "Open the auto-reply panel")],
-                              scope=BotCommandScopeChat(cfg.admin_user_id))
+    try:  # fails with "Chat not found" until the owner has pressed /start in the bot chat once
+        await bot.set_my_commands([BotCommand("start", "Open the auto-reply panel")],
+                                  scope=BotCommandScopeChat(cfg.admin_user_id))
+    except TelegramError:
+        pass
     info = await bot.get_webhook_info()
     me = await bot.get_me()
     return {"ok": True, "bot": f"@{me.username}", "webhook_url": info.url,
