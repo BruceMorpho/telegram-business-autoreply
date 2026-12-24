@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS chat_state(
   chat_id BIGINT NOT NULL,
   last_incoming_ts BIGINT,
   last_reply_ts BIGINT,
+  last_owner_message_id BIGINT,
   PRIMARY KEY(connection_id, chat_id)
 );
 CREATE TABLE IF NOT EXISTS connections(
@@ -121,6 +122,7 @@ class Database:
         def fn(c):
             c.execute("SELECT pg_advisory_xact_lock(727001)")  # avoid races between cold starts
             c.execute(SCHEMA)
+            c.execute("ALTER TABLE chat_state ADD COLUMN IF NOT EXISTS last_owner_message_id BIGINT")
             for k, v in DEFAULT_SETTINGS.items():
                 c.execute("INSERT INTO settings(key,value) VALUES(%s,%s) ON CONFLICT DO NOTHING", (k, v))
         self._tx(fn)
@@ -272,6 +274,21 @@ class Database:
         self._exec("UPDATE chat_state SET last_reply_ts=%s WHERE connection_id=%s AND chat_id=%s",
                    (prev, connection_id, chat_id))
 
+    def touch_owner(self, connection_id: str, chat_id: int, message_id: int):
+        """Record the latest manual owner message, preserving order across webhook workers."""
+        self._exec(
+            "INSERT INTO chat_state(connection_id,chat_id,last_owner_message_id) VALUES(%s,%s,%s) "
+            "ON CONFLICT (connection_id,chat_id) DO UPDATE SET last_owner_message_id="
+            "GREATEST(chat_state.last_owner_message_id, EXCLUDED.last_owner_message_id)",
+            (connection_id, chat_id, message_id))
+
+    def owner_replied_since(self, connection_id: str, chat_id: int, incoming_message_id: int) -> bool:
+        row = self._exec(
+            "SELECT last_owner_message_id FROM chat_state WHERE connection_id=%s AND chat_id=%s",
+            (connection_id, chat_id), "one")
+        return bool(row and row["last_owner_message_id"] is not None
+                    and row["last_owner_message_id"] > incoming_message_id)
+
     # ---- admin conversation state
     def set_admin_state(self, user_id: int, action: str, arg: str = ""):
         self._exec("INSERT INTO admin_state(user_id,action,arg) VALUES(%s,%s,%s) ON CONFLICT (user_id) "
@@ -296,3 +313,4 @@ class Database:
         self._exec("DELETE FROM processed_updates WHERE ts<%s", (cutoff,))
         self._exec("DELETE FROM processed_messages WHERE ts<%s", (cutoff,))
         self._exec("DELETE FROM logs WHERE id NOT IN (SELECT id FROM logs ORDER BY id DESC LIMIT 5000)")
+
