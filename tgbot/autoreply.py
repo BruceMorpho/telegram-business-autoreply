@@ -133,7 +133,7 @@ async def _on_message(update: Update, context):
         return
 
     if sender is not None and sender.id == conn["user_id"] and getattr(msg, "sender_business_bot", None) is None:
-        db.touch_owner(conn_id, chat_id)  # the owner replied manually; cancels a pending delayed auto-reply
+        db.touch_owner(conn_id, chat_id, msg.message_id)  # the owner replied manually; cancels a pending delayed auto-reply
 
     # ---- loop prevention: never answer the owner, bots, or messages sent via a business bot
     if sender is None or sender.is_bot or sender.id == conn["user_id"] \
@@ -179,17 +179,16 @@ async def _on_message(update: Update, context):
 
     # Serverless: the delay is awaited inside this request (Vercel allows up to 300 s with Fluid compute).
     delay = max(0, min(MAX_DELAY, db.get_int("reply_delay")))
-    started = int(time.time())
     who = sender.full_name + (f" @{sender.username}" if sender.username else "") + f" (id {sender.id})"
     snippet = (msg.text or msg.caption or "[media]")[:200]
-    await _deliver(context, conn_id, chat_id, tpls, prev_reply, delay, who, snippet, started)
+    await _deliver(context, conn_id, chat_id, tpls, prev_reply, delay, who, snippet, msg.message_id)
 
 
-async def _deliver(context, conn_id, chat_id, tpls, prev_reply, delay, who="", snippet="", started=0):
+async def _deliver(context, conn_id, chat_id, tpls, prev_reply, delay, who="", snippet="", incoming_message_id=0):
     db: Database = context.bot_data["db"]
     if delay:
         await asyncio.sleep(delay)
-        if db.owner_replied_since(conn_id, chat_id, started):
+        if db.owner_replied_since(conn_id, chat_id, incoming_message_id):
             db.log("info", "skipped", chat_id, "you replied manually first; auto-reply cancelled")
             return
     try:
@@ -223,3 +222,4 @@ async def _notify(context, who, snippet, count):
             f"New chat: {who}\nThey wrote: {snippet}\nAuto-reply sent ({count} message(s)). Continue from your account.")
     except TelegramError:
         pass  # owner has not pressed /start in the bot chat yet
+
