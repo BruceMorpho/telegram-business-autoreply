@@ -17,6 +17,8 @@ DEFAULT_SETTINGS = {
     "first_only_hours": "0",
     "chat_mode": "all",
     "reply_delay": "0",
+    "followup_enabled": "0",
+    "followup_delay": "1800",
 }
 
 SCHEMA = """
@@ -44,6 +46,13 @@ CREATE TABLE IF NOT EXISTS chat_state(
   last_incoming_ts BIGINT,
   last_reply_ts BIGINT,
   last_owner_message_id BIGINT,
+  last_incoming_message_id BIGINT,
+  PRIMARY KEY(connection_id, chat_id)
+);
+CREATE TABLE IF NOT EXISTS followups(
+  connection_id TEXT NOT NULL, chat_id BIGINT NOT NULL,
+  incoming_id BIGINT NOT NULL, due_at BIGINT NOT NULL, expires_at BIGINT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
   PRIMARY KEY(connection_id, chat_id)
 );
 CREATE TABLE IF NOT EXISTS connections(
@@ -123,6 +132,7 @@ class Database:
             c.execute("SELECT pg_advisory_xact_lock(727001)")  # avoid races between cold starts
             c.execute(SCHEMA)
             c.execute("ALTER TABLE chat_state ADD COLUMN IF NOT EXISTS last_owner_message_id BIGINT")
+            c.execute("ALTER TABLE chat_state ADD COLUMN IF NOT EXISTS last_incoming_message_id BIGINT")
             for k, v in DEFAULT_SETTINGS.items():
                 c.execute("INSERT INTO settings(key,value) VALUES(%s,%s) ON CONFLICT DO NOTHING", (k, v))
         self._tx(fn)
@@ -241,7 +251,7 @@ class Database:
         return cur.rowcount == 1
 
     # ---- per-chat timing (row-locked)
-    def touch_incoming(self, connection_id: str, chat_id: int) -> Optional[int]:
+    def touch_incoming(self, connection_id: str, chat_id: int, message_id: Optional[int] = None) -> Optional[int]:
         now = int(time.time())
 
         def fn(c):
@@ -249,8 +259,9 @@ class Database:
                       (connection_id, chat_id))
             row = c.execute("SELECT last_incoming_ts FROM chat_state WHERE connection_id=%s AND chat_id=%s FOR UPDATE",
                             (connection_id, chat_id)).fetchone()
-            c.execute("UPDATE chat_state SET last_incoming_ts=%s WHERE connection_id=%s AND chat_id=%s",
-                      (now, connection_id, chat_id))
+            c.execute("UPDATE chat_state SET last_incoming_ts=%s, last_incoming_message_id="
+                      "GREATEST(last_incoming_message_id,%s) WHERE connection_id=%s AND chat_id=%s",
+                      (now, message_id, connection_id, chat_id))
             return row["last_incoming_ts"]
         return self._tx(fn)
 
@@ -288,6 +299,59 @@ class Database:
             (connection_id, chat_id), "one")
         return bool(row and row["last_owner_message_id"] is not None
                     and row["last_owner_message_id"] > incoming_message_id)
+
+    # ---- durable, at-most-once follow-ups. New auto-replies only; never backfill.
+    def reserve_followup(self, conn_id, chat_id, incoming_id, due_at, expires_at):
+        if due_at >= expires_at:
+            return False
+        row = self._exec(
+            """INSERT INTO followups(connection_id,chat_id,incoming_id,due_at,expires_at)
+               SELECT %s,%s,%s,%s,%s
+               WHERE EXISTS (SELECT 1 FROM settings WHERE key='followup_enabled' AND value='1')
+               AND EXISTS (SELECT 1 FROM settings WHERE key='enabled' AND value='1')
+               AND EXISTS (SELECT 1 FROM chat_state WHERE connection_id=%s AND chat_id=%s
+                 AND COALESCE(last_incoming_message_id,0)<=%s AND COALESCE(last_owner_message_id,0)<=%s)
+               ON CONFLICT DO NOTHING RETURNING chat_id""",
+            (conn_id,chat_id,incoming_id,due_at,expires_at,conn_id,chat_id,incoming_id,incoming_id), "one")
+        return row is not None
+
+    def claim_followup(self, conn_id, chat_id, incoming_id, admin_id):
+        now = int(time.time())
+        row = self._exec(
+            """UPDATE followups f SET status='claimed'
+               FROM chat_state s, connections c
+               WHERE f.connection_id=%s AND f.chat_id=%s AND f.incoming_id=%s
+               AND f.status='pending' AND f.due_at<=%s AND f.expires_at>%s
+               AND s.connection_id=f.connection_id AND s.chat_id=f.chat_id
+               AND COALESCE(s.last_incoming_message_id,0)<=f.incoming_id
+               AND COALESCE(s.last_owner_message_id,0)<=f.incoming_id
+               AND c.connection_id=f.connection_id AND c.user_id=%s AND c.is_enabled=1 AND c.can_reply=1
+               AND EXISTS (SELECT 1 FROM settings WHERE key='followup_enabled' AND value='1')
+               AND EXISTS (SELECT 1 FROM settings WHERE key='enabled' AND value='1')
+               AND (NOT EXISTS (SELECT 1 FROM settings WHERE key='chat_mode' AND value='allowlist')
+                    OR EXISTS (SELECT 1 FROM allowed_chats WHERE chat_id=f.chat_id))
+               RETURNING f.chat_id""",
+            (conn_id,chat_id,incoming_id,now,now,admin_id), "one")
+        return row is not None
+
+    def followup_still_eligible(self, conn_id, chat_id, incoming_id):
+        row = self._exec(
+            """SELECT 1 FROM followups f JOIN chat_state s USING(connection_id,chat_id)
+               WHERE f.connection_id=%s AND f.chat_id=%s AND f.incoming_id=%s
+               AND f.status='claimed' AND f.expires_at>%s
+               AND COALESCE(s.last_incoming_message_id,0)<=f.incoming_id
+               AND COALESCE(s.last_owner_message_id,0)<=f.incoming_id
+               AND EXISTS (SELECT 1 FROM settings WHERE key='followup_enabled' AND value='1')
+               AND EXISTS (SELECT 1 FROM settings WHERE key='enabled' AND value='1')""",
+            (conn_id,chat_id,incoming_id,int(time.time())), "one")
+        return row is not None
+
+    def finish_followup(self, conn_id, chat_id, incoming_id, status, previous):
+        self._exec("UPDATE followups SET status=%s WHERE connection_id=%s AND chat_id=%s "
+                   "AND incoming_id=%s AND status=%s", (status,conn_id,chat_id,incoming_id,previous))
+
+    def cancel_pending_followups(self):
+        self._exec("UPDATE followups SET status='cancelled' WHERE status='pending'")
 
     # ---- admin conversation state
     def set_admin_state(self, user_id: int, action: str, arg: str = ""):

@@ -5,7 +5,7 @@ Two texts (msg1, msg2) are sent, in order, to a customer's FIRST message only.
 import re
 import time
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters
 
@@ -61,6 +61,20 @@ def _parse_delay(text: str):
     return int(round(secs)) if 0 <= secs <= MAX_DELAY else None
 
 
+def _parse_followup_delay(text):
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?)?\s*", text.lower())
+    if not m:
+        return None
+    unit = m.group(2) or "m"
+    seconds = float(m.group(1)) * (3600 if unit.startswith("h") else 60 if unit.startswith("m") else 1)
+    return int(round(seconds)) if 60 <= seconds <= 23 * 3600 else None
+
+
+def _fmt_followup_delay(seconds):
+    hours, rest = divmod(seconds, 3600)
+    return f"{hours}h " + _fmt_delay(rest) if hours and rest else f"{hours}h" if hours else _fmt_delay(rest)
+
+
 def _kind(t) -> str:
     return "not set" if t is None else f"set ({t['media_type']})"
 
@@ -70,6 +84,8 @@ def _panel(db):
     t1, t2 = db.get_template("msg1"), db.get_template("msg2")
     on = db.get("enabled") == "1"
     notify = db.get("notify") != "0"
+    follow = db.get("followup_enabled") == "1"
+    ft = db.get_template("followup")
     connected = any(c["is_enabled"] and c["can_reply"] for c in db.list_connections())
     text = "\n".join([
         "Auto-reply panel", "",
@@ -78,6 +94,8 @@ def _panel(db):
         f"Text 2: {_kind(t2)}",
         f"Sent: {_repeat_label(db)}",
         f"Delay before reply: {_fmt_delay(db.get_int('reply_delay'))}",
+        f"Follow-up: {'ON' if follow else 'OFF'} ({_fmt_followup_delay(db.get_int('followup_delay'))})",
+        f"Follow-up text: {_kind(ft)}",
         f"Business connection: {'connected' if connected else 'NOT connected'}",
     ])
     kb = InlineKeyboardMarkup([
@@ -86,6 +104,9 @@ def _panel(db):
         [InlineKeyboardButton(f"🤖 Auto-reply: {'On' if on else 'Off'}", callback_data="ar"),
          InlineKeyboardButton(f"⏱ {_repeat_label(db)}", callback_data="rp")],
         [InlineKeyboardButton(f"⏳ Delay: {_fmt_delay(db.get_int('reply_delay'))}", callback_data="dl")],
+        [InlineKeyboardButton(f"🔁 Follow-up: {'On' if follow else 'Off'}", callback_data="fu"),
+         InlineKeyboardButton("✏️ Follow-up text", callback_data="ft")],
+        [InlineKeyboardButton(f"⏳ Follow-up time: {_fmt_followup_delay(db.get_int('followup_delay'))}", callback_data="fd")],
         [InlineKeyboardButton(f"🔔 Notify me: {'On' if notify else 'Off'}", callback_data="nt"),
          InlineKeyboardButton("📊 Status", callback_data="st")],
     ])
@@ -110,11 +131,41 @@ def _status_text(db) -> str:
     return "\n".join(lines)[:4000]
 
 
+async def sync_commands(bot, admin_id):
+    commands = [
+        BotCommand("start", "Open auto-reply panel"),
+        BotCommand("followup", "Open follow-up settings"),
+        BotCommand("followuptext", "Set follow-up text"),
+        BotCommand("followuptime", "Set custom follow-up time"),
+        BotCommand("status", "View bot status"),
+        BotCommand("cancel", "Cancel current edit"),
+    ]
+    try:
+        await bot.set_my_commands(commands, scope=BotCommandScopeChat(admin_id))
+    except TelegramError:
+        pass
+
+
 async def menu(update: Update, context):
     db = context.bot_data["db"]
     db.clear_admin_state(update.effective_user.id)
+    await sync_commands(context.bot, update.effective_user.id)
     text, kb = _panel(db)
     await update.message.reply_text(text, reply_markup=kb)
+
+
+async def followup_text_command(update, context):
+    context.bot_data["db"].set_admin_state(update.effective_user.id, "capture", "followup")
+    await update.message.reply_text("Send your follow-up text now. /cancel to stop.")
+
+
+async def followup_time_command(update, context):
+    context.bot_data["db"].set_admin_state(update.effective_user.id, "followup_delay", "")
+    await update.message.reply_text("Enter custom follow-up delay: 1m to 23h, e.g. 30m or 2h. /cancel to stop.")
+
+
+async def status_command(update, context):
+    await update.message.reply_text(_status_text(context.bot_data["db"]))
 
 
 async def cancel(update: Update, context):
@@ -125,6 +176,16 @@ async def cancel(update: Update, context):
 async def on_content(update: Update, context):
     db = context.bot_data["db"]
     st = db.get_admin_state(update.effective_user.id)
+    if st and st["action"] == "followup_delay":
+        secs = _parse_followup_delay(update.message.text or "")
+        if secs is None:
+            await update.message.reply_text("Enter 1m to 23h, e.g. 10m, 30m, 2h. Numbers alone are minutes.")
+            return
+        db.set("followup_delay", secs)
+        db.clear_admin_state(update.effective_user.id)
+        text, kb = _panel(db)
+        await update.message.reply_text(text, reply_markup=kb)
+        return
     if st and st["action"] == "delay":
         secs = _parse_delay(update.message.text or "")
         if secs is None:
@@ -143,11 +204,14 @@ async def on_content(update: Update, context):
     except ValueError as e:
         await update.message.reply_text(str(e))
         return
+    if st["arg"] == "followup" and media_type != "text":
+        await update.message.reply_text("Please send a text message for the follow-up.")
+        return
     db.save_template(st["arg"], media_type, file_id, html)
     db.clear_admin_state(update.effective_user.id)
     _sync_active(db)
-    n = 1 if st["arg"] == "msg1" else 2
-    await update.message.reply_text(f"Text {n} saved. This is how it will look:")
+    label = "Follow-up text" if st["arg"] == "followup" else "Text 1" if st["arg"] == "msg1" else "Text 2"
+    await update.message.reply_text(f"{label} saved. This is how it will look:")
     await send_template(context.bot, update.effective_chat.id, db.get_template(st["arg"]))
     text, kb = _panel(db)
     await update.message.reply_text(text, reply_markup=kb)
@@ -162,6 +226,31 @@ async def on_cb(update: Update, context):
     data = q.data
     chat_id = q.message.chat.id
 
+    if data == "ft":
+        db.set_admin_state(q.from_user.id, "capture", "followup")
+        await q.answer()
+        await context.bot.send_message(chat_id, "Send your follow-up text now. Formatting and links work. /cancel to stop.")
+        return
+    if data == "fd":
+        db.set_admin_state(q.from_user.id, "followup_delay", "")
+        await q.answer()
+        await context.bot.send_message(chat_id, "Custom follow-up delay after the auto-reply: 1 minute to 23 hours. Examples: 10m, 30m, 2h. /cancel to stop.")
+        return
+    if data == "fu":
+        is_on = db.get("followup_enabled") == "1"
+        if not is_on and not db.get_template("followup"):
+            await q.answer("Set Follow-up text first", show_alert=True)
+            return
+        db.set("followup_enabled", "0" if is_on else "1")
+        if is_on:
+            db.cancel_pending_followups()
+        await q.answer("Follow-up " + ("OFF" if is_on else "ON"))
+        text, kb = _panel(db)
+        try:
+            await q.edit_message_text(text, reply_markup=kb)
+        except TelegramError:
+            pass
+        return
     if data in SLOTS:
         name, n = SLOTS[data]
         db.set_admin_state(q.from_user.id, "capture", name)
@@ -212,6 +301,8 @@ async def on_cb(update: Update, context):
             await q.answer("Set Text 1 first", show_alert=True)
             return
         db.set("enabled", "0" if db.get("enabled") == "1" else "1")
+        if db.get("enabled") == "0":
+            db.cancel_pending_followups()
         await q.answer("Auto-reply " + ("ON" if db.get("enabled") == "1" else "OFF"))
     elif data == "rp":
         h = db.get_float("first_only_hours")
@@ -240,7 +331,11 @@ async def on_cb(update: Update, context):
 def register(app: Application, admin_id: int):
     # UpdateType.MESSAGE: ignore business_message updates (your own chats with customers)
     who = filters.UpdateType.MESSAGE & filters.User(user_id=admin_id) & filters.ChatType.PRIVATE
-    app.add_handler(CommandHandler(["start", "menu", "help"], menu, filters=who), group=0)
+    app.add_handler(CommandHandler(["start", "menu", "help", "followup"], menu, filters=who), group=0)
+    app.add_handler(CommandHandler("followuptext", followup_text_command, filters=who), group=0)
+    app.add_handler(CommandHandler("followuptime", followup_time_command, filters=who), group=0)
+    app.add_handler(CommandHandler("status", status_command, filters=who), group=0)
     app.add_handler(CommandHandler("cancel", cancel, filters=who), group=0)
     app.add_handler(CallbackQueryHandler(on_cb), group=0)
     app.add_handler(MessageHandler(who & ~filters.COMMAND, on_content), group=0)
+
