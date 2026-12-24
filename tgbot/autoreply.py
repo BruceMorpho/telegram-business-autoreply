@@ -147,7 +147,7 @@ async def _on_message(update: Update, context):
         db.log("error", "skipped", chat_id, "bot has no reply permission")
         return
 
-    prev_incoming = db.touch_incoming(conn_id, chat_id)
+    prev_incoming = db.touch_incoming(conn_id, chat_id, msg.message_id)
 
     if db.get("enabled") != "1":
         return
@@ -181,10 +181,10 @@ async def _on_message(update: Update, context):
     delay = max(0, min(MAX_DELAY, db.get_int("reply_delay")))
     who = sender.full_name + (f" @{sender.username}" if sender.username else "") + f" (id {sender.id})"
     snippet = (msg.text or msg.caption or "[media]")[:200]
-    await _deliver(context, conn_id, chat_id, tpls, prev_reply, delay, who, snippet, msg.message_id)
+    await _deliver(context, conn_id, chat_id, tpls, prev_reply, delay, who, snippet, msg.message_id, int(msg.date.timestamp()))
 
 
-async def _deliver(context, conn_id, chat_id, tpls, prev_reply, delay, who="", snippet="", incoming_message_id=0):
+async def _deliver(context, conn_id, chat_id, tpls, prev_reply, delay, who="", snippet="", incoming_message_id=0, incoming_ts=0):
     db: Database = context.bot_data["db"]
     if delay:
         await asyncio.sleep(delay)
@@ -204,6 +204,14 @@ async def _deliver(context, conn_id, chat_id, tpls, prev_reply, delay, who="", s
                         raise
                     await asyncio.sleep(min(float(e.retry_after), 30))
             db.log("info", "reply_sent", chat_id, f"template={tpl['name']} ({i + 1}/{len(tpls)})")
+        if incoming_ts and db.get("followup_enabled") == "1":
+            # Isolate scheduling failures from the already-successful initial reply.
+            try:
+                from .followup import schedule_followup
+                await schedule_followup(db, conn_id, chat_id, incoming_message_id, incoming_ts)
+            except Exception as e:
+                log.warning("Follow-up scheduling failed for chat %s: %s", chat_id, type(e).__name__)
+                db.log("error", "followup_schedule_failed", chat_id, type(e).__name__)
         await _notify(context, who, snippet, len(tpls))
     except TelegramError as e:
         db.release_reply(conn_id, chat_id, prev_reply)  # let the next message try again
