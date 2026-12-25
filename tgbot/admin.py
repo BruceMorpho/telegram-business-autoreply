@@ -107,8 +107,30 @@ def _panel(db):
         [InlineKeyboardButton(f"🔁 Follow-up: {'On' if follow else 'Off'}", callback_data="fu"),
          InlineKeyboardButton("✏️ Follow-up text", callback_data="ft")],
         [InlineKeyboardButton(f"⏳ Follow-up time: {_fmt_followup_delay(db.get_int('followup_delay'))}", callback_data="fd")],
+        [InlineKeyboardButton(f"💬 Manual follow-up: {'On' if db.get('manual_followup_enabled') == '1' else 'Off'}", callback_data="mf")],
         [InlineKeyboardButton(f"🔔 Notify me: {'On' if notify else 'Off'}", callback_data="nt"),
          InlineKeyboardButton("📊 Status", callback_data="st")],
+    ])
+    return text, kb
+
+
+def _manual_panel(db):
+    on = db.get("manual_followup_enabled") == "1"
+    trigger = db.get("manual_followup_trigger")
+    delay = _fmt_followup_delay(db.get_int("manual_followup_delay"))
+    text = ("Manual follow-up\n\n"
+            f"Status: {'ON' if on else 'OFF'}\n"
+            f"Trigger: {'set' if trigger else 'not set'}\n"
+            f"Follow-up text: {_kind(db.get_template('manual_followup'))}\n"
+            f"Time: {delay}\n\n"
+            "Only a matching manual message triggers one quoted follow-up. "
+            "Any new customer or owner message cancels the wait.")
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🎯 Trigger message", callback_data="mft"),
+         InlineKeyboardButton("✏️ Follow-up text", callback_data="mfx")],
+        [InlineKeyboardButton(f"⏳ Custom time: {delay}", callback_data="mfd")],
+        [InlineKeyboardButton(f"Manual follow-up: {'On' if on else 'Off'}", callback_data="mfo")],
+        [InlineKeyboardButton("🏠 Back", callback_data="mfb")],
     ])
     return text, kb
 
@@ -137,6 +159,7 @@ async def sync_commands(bot, admin_id):
         BotCommand("followup", "Open follow-up settings"),
         BotCommand("followuptext", "Set follow-up text"),
         BotCommand("followuptime", "Set custom follow-up time"),
+        BotCommand("manualfollowup", "Open manual follow-up settings"),
         BotCommand("status", "View bot status"),
         BotCommand("cancel", "Cancel current edit"),
     ]
@@ -164,6 +187,13 @@ async def followup_time_command(update, context):
     await update.message.reply_text("Enter custom follow-up delay: 1m to 23h, e.g. 30m or 2h. /cancel to stop.")
 
 
+async def manual_followup_command(update, context):
+    db = context.bot_data["db"]
+    db.clear_admin_state(update.effective_user.id)
+    text, kb = _manual_panel(db)
+    await update.message.reply_text(text, reply_markup=kb)
+
+
 async def status_command(update, context):
     await update.message.reply_text(_status_text(context.bot_data["db"]))
 
@@ -176,6 +206,27 @@ async def cancel(update: Update, context):
 async def on_content(update: Update, context):
     db = context.bot_data["db"]
     st = db.get_admin_state(update.effective_user.id)
+    if st and st["action"] == "manual_trigger":
+        value = (update.message.text or "").strip()
+        if not value:
+            await update.message.reply_text("Send the exact text of the manual message.")
+            return
+        db.cancel_manual_followups()
+        db.set("manual_followup_trigger", value)
+        db.clear_admin_state(update.effective_user.id)
+        text, kb = _manual_panel(db)
+        await update.message.reply_text("Trigger saved.\n\n" + text, reply_markup=kb)
+        return
+    if st and st["action"] == "manual_delay":
+        secs = _parse_followup_delay(update.message.text or "")
+        if secs is None:
+            await update.message.reply_text("Enter 1m to 23h, e.g. 10m, 30m, 2h.")
+            return
+        db.set("manual_followup_delay", secs)
+        db.clear_admin_state(update.effective_user.id)
+        text, kb = _manual_panel(db)
+        await update.message.reply_text(text, reply_markup=kb)
+        return
     if st and st["action"] == "followup_delay":
         secs = _parse_followup_delay(update.message.text or "")
         if secs is None:
@@ -204,16 +255,18 @@ async def on_content(update: Update, context):
     except ValueError as e:
         await update.message.reply_text(str(e))
         return
-    if st["arg"] == "followup" and media_type != "text":
+    if st["arg"] in ("followup", "manual_followup") and media_type != "text":
         await update.message.reply_text("Please send a text message for the follow-up.")
         return
+    if st["arg"] == "manual_followup":
+        db.cancel_manual_followups()
     db.save_template(st["arg"], media_type, file_id, html)
     db.clear_admin_state(update.effective_user.id)
     _sync_active(db)
-    label = "Follow-up text" if st["arg"] == "followup" else "Text 1" if st["arg"] == "msg1" else "Text 2"
+    label = "Follow-up text" if st["arg"] in ("followup", "manual_followup") else "Text 1" if st["arg"] == "msg1" else "Text 2"
     await update.message.reply_text(f"{label} saved. This is how it will look:")
     await send_template(context.bot, update.effective_chat.id, db.get_template(st["arg"]))
-    text, kb = _panel(db)
+    text, kb = _manual_panel(db) if st["arg"] == "manual_followup" else _panel(db)
     await update.message.reply_text(text, reply_markup=kb)
 
 
@@ -226,6 +279,32 @@ async def on_cb(update: Update, context):
     data = q.data
     chat_id = q.message.chat.id
 
+    if data in ("mf", "mfb", "mfo"):
+        if data == "mfo":
+            is_on = db.get("manual_followup_enabled") == "1"
+            if not is_on and (not db.get("manual_followup_trigger") or not db.get_template("manual_followup")):
+                await q.answer("Set trigger and follow-up text first", show_alert=True)
+                return
+            db.set("manual_followup_enabled", "0" if is_on else "1")
+            if is_on:
+                db.cancel_manual_followups()
+        await q.answer()
+        text, kb = _panel(db) if data == "mfb" else _manual_panel(db)
+        try:
+            await q.edit_message_text(text, reply_markup=kb)
+        except TelegramError:
+            pass
+        return
+    if data in ("mft", "mfx", "mfd"):
+        action, arg, prompt = {
+            "mft": ("manual_trigger", "", "Send the exact manual message text to match. /cancel to stop."),
+            "mfx": ("capture", "manual_followup", "Send the separate follow-up text. /cancel to stop."),
+            "mfd": ("manual_delay", "", "Enter custom time from 1m to 23h, e.g. 30m. /cancel to stop."),
+        }[data]
+        db.set_admin_state(q.from_user.id, action, arg)
+        await q.answer()
+        await context.bot.send_message(chat_id, prompt)
+        return
     if data == "ft":
         db.set_admin_state(q.from_user.id, "capture", "followup")
         await q.answer()
@@ -334,6 +413,7 @@ def register(app: Application, admin_id: int):
     app.add_handler(CommandHandler(["start", "menu", "help", "followup"], menu, filters=who), group=0)
     app.add_handler(CommandHandler("followuptext", followup_text_command, filters=who), group=0)
     app.add_handler(CommandHandler("followuptime", followup_time_command, filters=who), group=0)
+    app.add_handler(CommandHandler("manualfollowup", manual_followup_command, filters=who), group=0)
     app.add_handler(CommandHandler("status", status_command, filters=who), group=0)
     app.add_handler(CommandHandler("cancel", cancel, filters=who), group=0)
     app.add_handler(CallbackQueryHandler(on_cb), group=0)

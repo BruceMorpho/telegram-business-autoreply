@@ -133,7 +133,14 @@ async def _on_message(update: Update, context):
         return
 
     if sender is not None and sender.id == conn["user_id"] and getattr(msg, "sender_business_bot", None) is None:
-        db.touch_owner(conn_id, chat_id, msg.message_id)  # the owner replied manually; cancels a pending delayed auto-reply
+        db.touch_owner(conn_id, chat_id, msg.message_id)  # cancels pending initial-message follow-up
+        if conn["is_enabled"] and conn["can_reply"] and db.get("manual_followup_enabled") == "1":
+            try:
+                from .followup import schedule_manual_followup
+                await schedule_manual_followup(db, conn_id, chat_id, msg.message_id, msg.text or "")
+            except Exception as e:
+                log.warning("Manual follow-up scheduling failed for chat %s: %s", chat_id, type(e).__name__)
+                db.log("error", "manual_followup_schedule_failed", chat_id, type(e).__name__)
 
     # ---- loop prevention: never answer the owner, bots, or messages sent via a business bot
     if sender is None or sender.is_bot or sender.id == conn["user_id"] \
@@ -147,7 +154,7 @@ async def _on_message(update: Update, context):
         db.log("error", "skipped", chat_id, "bot has no reply permission")
         return
 
-    prev_incoming = db.touch_incoming(conn_id, chat_id, msg.message_id)
+    prev_incoming = db.touch_incoming(conn_id, chat_id, msg.message_id, int(msg.date.timestamp()))
 
     if db.get("enabled") != "1":
         return
